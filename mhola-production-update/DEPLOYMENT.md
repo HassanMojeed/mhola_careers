@@ -1,11 +1,17 @@
-# mhola_careers production update
+# mhola_careers update bundle
 
-This bundle contains the updated app source and the API/static assets needed for the Vercel project.
+Prepared source package for the existing Vercel project `mhola_careers`; **not deployed**.
 
-## Apply to the project
-1. Extract these files at the root of the repository connected to Vercel, overwriting the matching files.
-2. Commit and push the changes to the production branch (usually `main`).
-3. In Vercel, ensure the `mhola` project is connected to that repository and production branch.
-4. After the updated files are pushed, tell the assistant the repository and branch; a production deployment can then be triggered. The project domain `mholacareers.vercel.app` is already assigned.
+## Completed and verified locally / in Supabase
 
-The app runtime is embedded in `index.html`; `app-script.js` is its matching editable source.
+- Supabase migration `application_stage_history_status` was applied to project `vwpmplsebddydgmispcs` (version `20261208214618`) and the live `jobs_status_check` was read back with all tracker stages.
+- Node syntax checks and regression tests passed for eligibility, Himalayas normalization/query behavior, source attribution/application-link preservation, source runtime cadence and function entry wiring.
+- The frontend source/inline-script match, bundle gzip round-trip, and archive integrity checks passed.
+
+## Still required before Vercel deployment
+
+- Signed-in browser flow and real per-user save/stage persistence were not end-to-end tested; there was no test account/session available.
+- The new Supabase Edge Function has not been deployed or invoked against live provider APIs. Current production feed remains Jobicy/Remote OK until that is done.
+- Recheck Vercel routing/environment variables and run signed-in smoke tests on a preview before production promotion.
+
+Do not deploy/promote this bundle until those checks pass. Keep the existing project and production domain; do not create a new Vercel project.
