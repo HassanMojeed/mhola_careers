@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "mhola_careers",
+  "short_name": "mhola_careers",
+  "description": "An international remote-first job discovery platform that helps people find relevant career opportunities across the world.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#111827",
+  "icons": [
+    {
+      "src": "/assets/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
