@@ -17,7 +17,10 @@ const HIMALAYAS_REFRESH_MS = 24 * 60 * 60 * 1000;
 const HIMALAYAS_MAX_PAGES_PER_QUERY = 2;
 const HIMALAYAS_MAX_AVAILABILITY_CHECKS = 30;
 const JOBICY_STATUS_BATCH = 100;
+const JOBICY_REFRESH_MS = 60 * 60 * 1000;
 const nowISO = () => new Date().toISOString();
+// SHA-256 of this file as deployed, so a run can prove which build is live (null when the runtime cannot read it).
+const sourceSha256 = async () => { try { const bytes=new TextEncoder().encode(await Deno.readTextFile(new URL(import.meta.url))); return [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(b=>b.toString(16).padStart(2,'0')).join(''); } catch { return null; } };
 const chunk = (items,size) => { const out=[]; for(let i=0;i<items.length;i+=size) out.push(items.slice(i,i+size)); return out; };
 // Retry-After is either a number of seconds or an HTTP date; return the resulting time as ISO, or null.
 const retryAfterUntil = (value,from) => { if(!value) return null; const s=String(value).trim(),d=/^\d+$/.test(s)?new Date(from.getTime()+Number(s)*1000):new Date(s); return Number.isNaN(d.getTime())?null:d.toISOString(); };
@@ -166,14 +169,20 @@ Deno.serve(async req=>{
     const previous=sanitizeProviderStatus(syncRows?.[0]?.provider_status||{});
     const hLast=Date.parse(previous.himalayas?.last_fetched_at||'');
     const himalayasDue=!Number.isFinite(hLast)||now.getTime()-hLast>=HIMALAYAS_REFRESH_MS;
+    const jLast=Date.parse(previous.jobicy?.last_fetched_at||'');
+    const jobicyDue=!Number.isFinite(jLast)||now.getTime()-jLast>=JOBICY_REFRESH_MS;
     const run=await db('job_feed_refresh_runs',{method:'POST',headers:{prefer:'return=representation'},body:JSON.stringify({started_at:iso,status:'running'})});
     runId=run?.[0]?.id||null;
     const batch=Number(new URL(req.url).searchParams.get('batch')??new Date().getUTCHours());
     const feeds=providerFeeds();
-    const names=['jobicy','remoteok',...(himalayasDue?['himalayas']:[]),'providers'];
-    const results=await Promise.allSettled([fetchJobicy(),fetchRemoteOK(),...(himalayasDue?[fetchHimalayas()]:[]),fetchProviders(Number.isFinite(batch)?batch:0,feeds)]);
+    const names=[...(jobicyDue?['jobicy']:[]),'remoteok',...(himalayasDue?['himalayas']:[]),'providers'];
+    const results=await Promise.allSettled([...(jobicyDue?[fetchJobicy()]:[]),fetchRemoteOK(),...(himalayasDue?[fetchHimalayas()]:[]),fetchProviders(Number.isFinite(batch)?batch:0,feeds)]);
     let feed=[]; const resultByName=new Map(names.map((name,i)=>[name,results[i]]));
     for(const source of ['jobicy','remoteok','himalayas']) {
+      if(source==='jobicy'&&!jobicyDue) {
+        provider.jobicy={...(previous.jobicy||{}),ok:true,skipped_due_to_cadence:true};
+        stats.jobicy={skipped_due_to_cadence:true,last_fetched_at:previous.jobicy?.last_fetched_at||null}; continue;
+      }
       if(source==='himalayas'&&!himalayasDue) {
         provider.himalayas={...(previous.himalayas||{}),ok:true,skipped_due_to_cadence:true};
         stats.himalayas={skipped_due_to_cadence:true,last_fetched_at:previous.himalayas?.last_fetched_at||null}; continue;
@@ -229,8 +238,6 @@ Deno.serve(async req=>{
         stats[source]={fetched:raw.length,matched:rows.filter(x=>x.role_category!=='unclassified').length,placed_main:rows.filter(x=>x.feed_status==='main').length,needs_verification:rows.filter(x=>x.feed_status==='needs_verification').length,rejected:rows.filter(x=>x.feed_status==='rejected').length};
       }
     }
-    // If an availability detail lookup fails, do not deactivate previously stored Himalayas data.
-    for(const source of ['jobicy','remoteok']) { if(source==='jobicy'&&failures.jobicy_status) continue; }
     let unique=[],keys=new Set();
     // Stable sort by source priority, so an employer ATS posting wins over an aggregator copy with the same dedupe key.
     for(const row of [...feed].sort((a,b)=>(SOURCE_PRIORITY[a.source]??9)-(SOURCE_PRIORITY[b.source]??9))) { if(keys.has(row.dedupe_key)) continue; keys.add(row.dedupe_key); unique.push(row); }
@@ -245,7 +252,7 @@ Deno.serve(async req=>{
     await db('job_feed_sync?id=eq.true',{method:'PATCH',headers:{prefer:'return=minimal'},body:JSON.stringify({last_attempt_at:iso,last_success_at:iso,total_listings:main.length,needs_verification_count:verify.length,provider_status:nextStatus,last_run_id:runId,updated_at:iso})});
     const partial=Object.values(provider).some(x=>!x.ok)||Object.keys(failures).length>0;
     await db(`job_feed_refresh_runs?id=eq.${runId}`,{method:'PATCH',headers:{prefer:'return=minimal'},body:JSON.stringify({completed_at:nowISO(),status:partial?'partial':'success',source_stats:stats,pipeline_stats:pipeline,error_message:Object.keys(failures).length?JSON.stringify(failures).slice(0,400):null})});
-    return reply({success:true,checked_at:iso,active_listings:main.length,needs_verification:verify.length,provider_status:provider,run_id:runId});
+    return reply({success:true,checked_at:iso,active_listings:main.length,needs_verification:verify.length,provider_status:provider,run_id:runId,source_sha256:await sourceSha256()});
   } catch(e) {
     try { if(runId) await db(`job_feed_refresh_runs?id=eq.${runId}`,{method:'PATCH',headers:{prefer:'return=minimal'},body:JSON.stringify({completed_at:nowISO(),status:'failed',source_stats:stats,pipeline_stats:{provider_failures:failures},error_message:String(e.message||e).slice(0,400)})}); } catch {}
     return reply({error:'Job-feed refresh failed; existing listing state was not bulk-deactivated',message:String(e.message||e).slice(0,250),run_id:runId},500);

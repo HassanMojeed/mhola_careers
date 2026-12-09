@@ -90,6 +90,36 @@ function categoryFor(title) {
   if (/\bdata\b/i.test(title)) return /\breport(?:ing)?\b/i.test(title) ? 'data_reporting_analyst' : 'data_analyst';
   return 'analytics_specialist';
 }
+// Version 13 kept a remote role with a stated geography in Main and showed the source's own limits: tier5 for
+// one location, tier2 for an explicit multi-region scope, tier4 when sponsorship is stated. Version 14 rejects
+// those roles and sends the rest to Needs Verification, which emptied the Jobicy and Remote OK part of the feed.
+// Those two sources therefore use the version-13 decision and evidence shape; every other source keeps the
+// version-14 rule below.
+function legacyEvidence(raw, s) {
+  const {location,countryList,regions,explicitNigeria,global,regionMulti,countryNigeria,nigeriaTimezoneExcluded,sponsorship,relocation,remote,excludesNigeria,employerSource,desc}=s;
+  const workFromAnywhere=raw.worldwide===true||/\banywhere\b/i.test(location);
+  const timezoneRestrictions=Array.isArray(raw.timezoneRestrictions)?raw.timezoneRestrictions:[];
+  // Version 13 read on-site/hybrid from the location only; descriptions that merely mention a hybrid or
+  // office-based arrangement (as several stored Main rows do) were not treated as a location requirement.
+  const onsite=/\b(?:on[- ]?site|in[- ]office|office[- ]based)\b/i.test(location);
+  const hybrid=/\bhybrid\b/i.test(location);
+  const restricted=Boolean(location)||timezoneRestrictions.length>0;
+  const remoteScope=global||workFromAnywhere?'worldwide':countryNigeria||explicitNigeria?'includes_nigeria':restricted?'geographically_restricted':'unspecified';
+  const evidence={location,countryList,regions,remoteScope,workFromAnywhere,hybrid,timezoneRestrictions,explicitNigeria,global,regionMulti,countryNigeria,nigeriaTimezoneExcluded,sponsorship,relocation,remote,onsite,excludesNigeria,employerCountry:employerSource||null};
+  let tier=null,status='rejected',reasons=[];
+  if(excludesNigeria) reasons.push('Explicitly excludes Nigeria or the applicant’s region.');
+  else if(nigeriaTimezoneExcluded) reasons.push('Source timezone restrictions exclude Nigeria (UTC+1); not treated as Nigeria-eligible.');
+  else if((onsite||hybrid)&&!explicitNigeria&&!countryNigeria&&!global&&!relocation&&!sponsorship) reasons.push('Hybrid or on-site location is not accessible from Nigeria; no relocation arrangement confirmed.');
+  else if(global||workFromAnywhere) { tier='tier1';status='main';reasons.push('Source explicitly describes worldwide/global eligibility.'); }
+  else if(regionMulti&&(countryList.some(c=>/nigeria|^ng$/i.test(c))||/\b(?:nigeria|nigerian)\b/i.test(desc))) { tier='tier2';status='main';reasons.push('International multi-region eligibility has explicit Nigeria evidence.'); }
+  else if(countryNigeria||explicitNigeria) { tier='tier3';status='main';reasons.push('Nigeria is explicitly included in the eligible locations.'); }
+  else if(sponsorship||relocation) { tier='tier4';status='main';reasons.push(sponsorship?'Remote role; work authorization sponsorship is explicitly stated.':'Relocation support is explicitly stated.'); }
+  else if(regionMulti) { tier='tier2';status='main';reasons.push('Remote role with explicit multi-region scope; the location restriction is shown as stated.'); }
+  else if(remote&&restricted) { tier='tier5';status='main';reasons.push('Remote role with geography/time-zone restrictions; shown with the source’s stated limits.'); }
+  else if(remote) { tier='tier5';status='needs_verification';reasons.push('Relevant remote role, but no source evidence confirms eligible countries.'); }
+  else reasons.push('No verifiable remote, Nigeria-country, international-region, sponsorship, or relocation arrangement.');
+  return {tier,status,reasons,evidence,remoteType:relocation&&!remote?'relocation':onsite||hybrid?'hybrid':remote?'fully_remote':'unknown'};
+}
 function normalizeEvidence(raw, employerCountry) {
   const location = String(raw.location || raw.location_policy || raw.jobGeo || '').trim();
   const desc = `${raw.title || ''}\n${raw.description || ''}\n${raw.excerpt || ''}\n${raw.location_policy || ''}\n${location}`;
@@ -114,6 +144,8 @@ function normalizeEvidence(raw, employerCountry) {
   const onsite = /\b(?:on[- ]?site|in[- ]office|office[- ]based|hybrid)\b/i.test(location) || /\b(?:on[- ]?site|in[- ]office|office[- ]based|hybrid position)\b/i.test(desc);
   const employerSource = employerCountry || raw.employer_country || '';
   const africaEmployer = employerSource ? AFRICA_COUNTRIES.test(String(employerSource)) : /\b(?:headquartered|head office|company is based|employer based|based in)\s+(?:in\s+)?(?:nigeria|ghana|kenya|south africa|egypt|ethiopia|uganda|tanzania|rwanda|senegal|morocco|tunisia|cameroon|ivory coast|cote d['’]?ivoire)\b/i.test(desc);
+  const source=String(raw.source||'').toLowerCase();
+  if(source==='jobicy'||source==='remoteok') return legacyEvidence(raw,{location,countryList,regions,explicitNigeria,global,regionMulti,countryNigeria,nigeriaTimezoneExcluded,sponsorship,relocation,remote,excludesNigeria,employerSource,desc});
   const evidence = { location, countryList, regions, explicitNigeria, global, regionMulti, countryNigeria, nigeriaTimezoneExcluded, sponsorship, relocation, localOnly, remote, onsite, excludesNigeria, employerCountry:employerSource||null };
   let tier=null,status='rejected',reasons=[];
   if (excludesNigeria) reasons.push('Explicitly excludes Nigeria or the applicant’s region.');
