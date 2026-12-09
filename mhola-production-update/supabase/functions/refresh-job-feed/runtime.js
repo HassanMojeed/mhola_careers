@@ -19,8 +19,13 @@ const HIMALAYAS_MAX_AVAILABILITY_CHECKS = 30;
 const JOBICY_STATUS_BATCH = 100;
 const JOBICY_REFRESH_MS = 60 * 60 * 1000;
 const nowISO = () => new Date().toISOString();
-// SHA-256 of this file as deployed, so a run can prove which build is live (null when the runtime cannot read it).
-const sourceSha256 = async () => { try { const bytes=new TextEncoder().encode(await Deno.readTextFile(new URL(import.meta.url))); return [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(b=>b.toString(16).padStart(2,'0')).join(''); } catch { return null; } };
+// Fingerprint of the running code, so a run can show which build is live. The deployed module has no
+// readable file at import.meta.url, so the hash is taken over the source text of the functions listed
+// here. The runtime does not run the uploaded file as-is, so the values cannot be reproduced from the
+// bundle; they only compare with the values from another deployment.
+const SOURCE_PARTS = [['normalizeJob',normalizeJob],['fetchJobicy',fetchJobicy],['fetchRemoteOK',fetchRemoteOK],['fetchHimalayas',fetchHimalayas],['checkHimalayas',checkHimalayas],['verifyHimalayas',verifyHimalayas],['toRawJob',toRawJob],['fetchProviders',fetchProviders],['upsert',upsert],['setHimalayasInactive',setHimalayasInactive],['handler',handler]];
+const sha256Hex = async (value) => [...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value)))].map(b=>b.toString(16).padStart(2,'0')).join('');
+const sourceSha256 = async () => { try { const parts=Object.fromEntries(await Promise.all(SOURCE_PARTS.map(async ([name,fn])=>[name,await sha256Hex(fn.toString())]))); return {sha256:await sha256Hex(SOURCE_PARTS.map(([,fn])=>fn.toString()).join('\n')),parts}; } catch { return null; } };
 const chunk = (items,size) => { const out=[]; for(let i=0;i<items.length;i+=size) out.push(items.slice(i,i+size)); return out; };
 // Retry-After is either a number of seconds or an HTTP date; return the resulting time as ISO, or null.
 const retryAfterUntil = (value,from) => { if(!value) return null; const s=String(value).trim(),d=/^\d+$/.test(s)?new Date(from.getTime()+Number(s)*1000):new Date(s); return Number.isNaN(d.getTime())?null:d.toISOString(); };
@@ -159,7 +164,7 @@ async function setHimalayasInactive(sourceId,now,status) {
   const encoded=encodeURIComponent(sourceId);
   await db(`job_feed?source=eq.himalayas&source_id=eq.${encoded}`,{method:'PATCH',headers:{prefer:'return=minimal'},body:JSON.stringify({is_active:false,feed_status:'inactive',verification_status:status,verified_at:now})});
 }
-Deno.serve(async req=>{
+async function handler(req) {
   if(req.method!=='POST') return reply({error:'Method not allowed'},405);
   const secret=Deno.env.get('JOBS_REFRESH_SECRET')||'';
   if(!secret||req.headers.get('x-northstar-refresh-secret')!==secret) return reply({error:'Unauthorized'},401);
@@ -252,11 +257,13 @@ Deno.serve(async req=>{
     await db('job_feed_sync?id=eq.true',{method:'PATCH',headers:{prefer:'return=minimal'},body:JSON.stringify({last_attempt_at:iso,last_success_at:iso,total_listings:main.length,needs_verification_count:verify.length,provider_status:nextStatus,last_run_id:runId,updated_at:iso})});
     const partial=Object.values(provider).some(x=>!x.ok)||Object.keys(failures).length>0;
     await db(`job_feed_refresh_runs?id=eq.${runId}`,{method:'PATCH',headers:{prefer:'return=minimal'},body:JSON.stringify({completed_at:nowISO(),status:partial?'partial':'success',source_stats:stats,pipeline_stats:pipeline,error_message:Object.keys(failures).length?JSON.stringify(failures).slice(0,400):null})});
-    return reply({success:true,checked_at:iso,active_listings:main.length,needs_verification:verify.length,provider_status:provider,run_id:runId,source_sha256:await sourceSha256()});
+    const fingerprint=await sourceSha256();
+    return reply({success:true,checked_at:iso,active_listings:main.length,needs_verification:verify.length,provider_status:provider,run_id:runId,source_sha256:fingerprint?.sha256??null,source_sha256_parts:fingerprint?.parts??null});
   } catch(e) {
     try { if(runId) await db(`job_feed_refresh_runs?id=eq.${runId}`,{method:'PATCH',headers:{prefer:'return=minimal'},body:JSON.stringify({completed_at:nowISO(),status:'failed',source_stats:stats,pipeline_stats:{provider_failures:failures},error_message:String(e.message||e).slice(0,400)})}); } catch {}
     return reply({error:'Job-feed refresh failed; existing listing state was not bulk-deactivated',message:String(e.message||e).slice(0,250),run_id:runId},500);
   }
-});
+}
+Deno.serve(handler);
 
 function sanitizeProviderStatus(value) { return value && typeof value==='object'&&!Array.isArray(value)?value:{}; }
