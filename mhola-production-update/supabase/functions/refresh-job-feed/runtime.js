@@ -1,7 +1,18 @@
 import { evaluateListing } from './eligibility.mjs';
 import { buildHimalayasQueries, normalizeHimalayasJob } from './himalayas-provider.mjs';
+import { collectJobs } from './collect.mjs';
+import { sliceBatch } from './ats.mjs';
+import { COMPANIES } from './companies.mjs';
 
-const SUPPORTED = ['jobicy', 'remoteok', 'himalayas'];
+const SUPPORTED = ['jobicy', 'remoteok', 'himalayas', 'greenhouse', 'lever', 'ashby', 'arbeitnow', 'remotive', 'adzuna'];
+// Sources supplied by the provider bundle. Jobicy, Remote OK and Himalayas keep the existing fetchers in this file,
+// so the bundle's copies of those three stay switched off (Himalayas also ships disabled in collect.mjs).
+const PROVIDER_SOURCES = ['greenhouse', 'lever', 'ashby', 'arbeitnow', 'remotive', 'adzuna'];
+const PROVIDER_BATCH_SIZE = 150;
+const PROVIDER_MAX_AGE_DAYS = 30;
+const SOURCE_LABELS = {jobicy:'Jobicy',remoteok:'Remote OK',himalayas:'Himalayas',greenhouse:'Greenhouse',lever:'Lever',ashby:'Ashby',arbeitnow:'Arbeitnow',remotive:'Remotive',adzuna:'Adzuna'};
+// Employer ATS links beat aggregator copies of the same job; same order as normalize.mjs.
+const SOURCE_PRIORITY = {greenhouse:1,lever:1,ashby:1,arbeitnow:2,himalayas:3,jobicy:3,remotive:3,remoteok:4,adzuna:5};
 const HIMALAYAS_REFRESH_MS = 24 * 60 * 60 * 1000;
 const HIMALAYAS_MAX_PAGES_PER_QUERY = 2;
 const HIMALAYAS_MAX_AVAILABILITY_CHECKS = 30;
@@ -49,7 +60,7 @@ function normalizeJob(raw,source,statusEvidence='source_current') {
     verification_status:statusEvidence,verified_at:nowISO(),is_active:eligible,
     salary_min:Number(raw.salary_min)||null,salary_max:Number(raw.salary_max)||null,
     salary_currency:String(raw.salary_currency||''),salary_period:String(raw.salary_period||''),
-    employment_type:String(raw.employment_type||''),source_attribution:String(raw.source_attribution||({jobicy:'Jobicy',remoteok:'Remote OK',himalayas:'Himalayas'}[source]||source)),
+    employment_type:String(raw.employment_type||''),source_attribution:String(raw.source_attribution||SOURCE_LABELS[source]||source),
     dedupe_key:`${a.company.toLowerCase()}|${a.title.toLowerCase()}|${a.publishedAt?.slice(0,10)||''}`
   };
 }
@@ -112,6 +123,28 @@ async function verifyHimalayas(rawJobs) {
   await Promise.all(Array.from({length:Math.min(4,toCheck.length)},worker));
   return {accepted,current,closed,errors,availabilityChecks:toCheck.length};
 }
+// Map a bundle job (camelCase) onto the raw shape normalizeJob/evaluateListing already understand.
+function toRawJob(job) {
+  return {
+    source_id:job.sourceId,source_url:job.url,application_url:job.applyUrl||job.url,
+    title:job.title,company:job.company,description:job.description,published_at:job.postedAt,
+    location:job.location,remote:job.remote===true,employment_type:job.employmentType||'',
+    salary_min:job.salaryMin,salary_max:job.salaryMax,salary_currency:job.salaryCurrency||'',
+    source_attribution:job.attribution||SOURCE_LABELS[job.source]||job.source
+  };
+}
+function providerFeeds() {
+  // Adzuna must stay undefined until its secrets exist: any object here switches the feed on, and collect.mjs
+  // only consults its own secret check when the option is absent.
+  const adzuna=Deno.env.get('ADZUNA_APP_ID')&&Deno.env.get('ADZUNA_APP_KEY')?{}:undefined;
+  return {jobicy:false,remoteok:false,himalayas:false,arbeitnow:{maxPages:3},remotive:{},adzuna};
+}
+async function fetchProviders(batch,feeds) {
+  const collected=await collectJobs({companies:sliceBatch(COMPANIES,batch,PROVIDER_BATCH_SIZE),feeds,keywords:[],maxAgeDays:PROVIDER_MAX_AGE_DAYS,concurrency:8});
+  const bySource=new Map(PROVIDER_SOURCES.map(source=>[source,[]]));
+  for(const job of collected.jobs) bySource.get(job.source)?.push(toRawJob(job));
+  return {bySource,errors:collected.errors,collected:collected.stats.fetched||{}};
+}
 async function upsert(path,rows,conflict) {
   for(let i=0;i<rows.length;i+=100) await db(`${path}?on_conflict=${encodeURIComponent(conflict)}`,{method:'POST',headers:{prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(rows.slice(i,i+100))});
 }
@@ -131,8 +164,10 @@ Deno.serve(async req=>{
     const himalayasDue=!Number.isFinite(hLast)||now.getTime()-hLast>=HIMALAYAS_REFRESH_MS;
     const run=await db('job_feed_refresh_runs',{method:'POST',headers:{prefer:'return=representation'},body:JSON.stringify({started_at:iso,status:'running'})});
     runId=run?.[0]?.id||null;
-    const names=['jobicy','remoteok',...(himalayasDue?['himalayas']:[])];
-    const results=await Promise.allSettled([fetchJobicy(),fetchRemoteOK(),...(himalayasDue?[fetchHimalayas()]:[])]);
+    const batch=Number(new URL(req.url).searchParams.get('batch')??new Date().getUTCHours());
+    const feeds=providerFeeds();
+    const names=['jobicy','remoteok',...(himalayasDue?['himalayas']:[]),'providers'];
+    const results=await Promise.allSettled([fetchJobicy(),fetchRemoteOK(),...(himalayasDue?[fetchHimalayas()]:[]),fetchProviders(Number.isFinite(batch)?batch:0,feeds)]);
     let feed=[]; const resultByName=new Map(names.map((name,i)=>[name,results[i]]));
     for(const source of ['jobicy','remoteok','himalayas']) {
       if(source==='himalayas'&&!himalayasDue) {
@@ -168,10 +203,28 @@ Deno.serve(async req=>{
       } else feed.push(...rows.filter(x=>x.is_active));
       stats[source]={fetched:raw.length,matched:rows.filter(x=>x.role_category!=='unclassified').length,placed_main:rows.filter(x=>x.feed_status==='main').length,needs_verification:rows.filter(x=>x.feed_status==='needs_verification').length,rejected:rows.filter(x=>x.feed_status==='rejected').length};
     }
+    const bundle=resultByName.get('providers');
+    if(bundle.status==='rejected') {
+      const message=String(bundle.reason?.message||'Provider bundle failed').slice(0,200);
+      for(const source of PROVIDER_SOURCES) { provider[source]={...(previous[source]||{}),ok:false,temporarily_unavailable:true,error:message}; failures[source]=message; }
+    } else {
+      const {bySource,errors:providerErrors,collected}=bundle.value;
+      for(const source of PROVIDER_SOURCES) {
+        if(source==='adzuna'&&feeds.adzuna===undefined) { provider.adzuna={ok:true,skipped_not_configured:true}; stats.adzuna={skipped_not_configured:true}; continue; }
+        const raw=bySource.get(source)||[], rows=raw.map(x=>normalizeJob(x,source,'source_current'));
+        const sourceErrors=providerErrors.filter(x=>x.source===source), feedError=sourceErrors.find(x=>!x.company), boardErrors=sourceErrors.filter(x=>x.company);
+        if(feedError) provider[source]={...(previous[source]||{}),ok:false,temporarily_unavailable:true,error:String(feedError.message||'Provider failed').slice(0,200)};
+        else provider[source]={ok:true,fetched:raw.length,collected:collected[source]||0,last_fetched_at:iso,...(boardErrors.length?{board_errors:boardErrors.length}:{})};
+        for(const x of sourceErrors) failures[`${source}_${x.company||'feed'}`]=String(x.message||'Provider failed').slice(0,200);
+        feed.push(...rows.filter(x=>x.is_active));
+        stats[source]={fetched:raw.length,matched:rows.filter(x=>x.role_category!=='unclassified').length,placed_main:rows.filter(x=>x.feed_status==='main').length,needs_verification:rows.filter(x=>x.feed_status==='needs_verification').length,rejected:rows.filter(x=>x.feed_status==='rejected').length};
+      }
+    }
     // If an availability detail lookup fails, do not deactivate previously stored Himalayas data.
     for(const source of ['jobicy','remoteok']) { if(source==='jobicy'&&failures.jobicy_status) continue; }
     let unique=[],keys=new Set();
-    for(const row of feed) { if(keys.has(row.dedupe_key)) continue; keys.add(row.dedupe_key); unique.push(row); }
+    // Stable sort by source priority, so an employer ATS posting wins over an aggregator copy with the same dedupe key.
+    for(const row of [...feed].sort((a,b)=>(SOURCE_PRIORITY[a.source]??9)-(SOURCE_PRIORITY[b.source]??9))) { if(keys.has(row.dedupe_key)) continue; keys.add(row.dedupe_key); unique.push(row); }
     if(unique.length) await upsert('job_feed',unique,'source,source_id');
     const audit=unique.map(x=>({source:x.source,source_id:x.source_id,run_id:runId,last_seen_at:iso,title:x.title,company:x.company,source_url:x.source_url,application_url:x.application_url,published_at:x.published_at,source_location:x.location_policy,employer_country:x.employer_country,decision:x.feed_status,rejection_reason:x.eligibility_evidence?.reason||null,reason_codes:x.match_reasons||[],normalized_payload:{role_category:x.role_category,eligibility_tier:x.eligibility_tier,verification_status:x.verification_status,score:x.match_score},raw_payload:{}}));
     if(audit.length) await upsert('job_feed_candidate_audit',audit,'source,source_id');
