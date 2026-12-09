@@ -25,7 +25,7 @@ Deno.serve(async (req) => {
   const { jobs, errors, stats } = await collectJobs({
     companies: sliceBatch(COMPANIES, batch, BATCH_SIZE),
     feeds: {
-      jobicy: { count: 50 },
+      remotive: { category: "data" },
       arbeitnow: { maxPages: 3 },
       // adzuna: { countries: ["gb", "us", "ca"], what: "data analyst" },
     },

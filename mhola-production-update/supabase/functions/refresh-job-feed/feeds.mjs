@@ -2,7 +2,7 @@
 // show "via <attribution>" and link to job.url on your site, as these feeds require.
 
 import { fetchJson } from "./http.mjs";
-import { decodeEntities, htmlToText, makeJob } from "./normalize.mjs";
+import { htmlToText, makeJob } from "./normalize.mjs";
 
 const env = (k) => globalThis.Deno?.env.get(k);
 
@@ -36,32 +36,8 @@ export async function fetchArbeitnow({ maxPages = 3, region = "eu" } = {}) {
   return jobs;
 }
 
-/** Jobicy: remote jobs. No key. Rate-limited, so call it about once an hour at most. */
-export async function fetchJobicy({ count = 50, geo, industry, tag } = {}) {
-  const u = new URL("https://jobicy.com/api/v2/remote-jobs");
-  u.searchParams.set("count", String(count));
-  if (geo) u.searchParams.set("geo", geo);
-  if (industry) u.searchParams.set("industry", industry);
-  if (tag) u.searchParams.set("tag", tag);
-  const data = await fetchJson(u);
-  return (data.jobs ?? []).map((j) => makeJob({
-    source: "jobicy",
-    sourceId: j.id,
-    title: decodeEntities(j.jobTitle),
-    company: j.companyName,
-    location: j.jobGeo,
-    remote: true,
-    employmentType: [].concat(j.jobType ?? []).join(", "),
-    salaryMin: j.salaryMin ?? j.annualSalaryMin,
-    salaryMax: j.salaryMax ?? j.annualSalaryMax,
-    salaryCurrency: j.salaryCurrency,
-    description: htmlToText(j.jobDescription || j.jobExcerpt),
-    url: j.url,
-    postedAt: j.pubDate,
-    tags: [...[].concat(j.jobIndustry ?? []), j.jobLevel],
-    attribution: "Jobicy",
-  }));
-}
+// Jobicy, Remote OK and Himalayas are not collected here: runtime.js fetches
+// those three itself (status batching, hourly Jobicy guard, availability checks).
 
 /** Remotive: remote jobs. No key. Small feed, delayed 24h; link back to Remotive. */
 export async function fetchRemotive({ search, category, limit } = {}) {
@@ -85,30 +61,6 @@ export async function fetchRemotive({ search, category, limit } = {}) {
     tags: [j.category, ...(j.tags ?? [])],
     attribution: "Remotive",
   }));
-}
-
-/** Remote OK: remote jobs. No key. First array item is a legal notice; link to the Remote OK URL. */
-export async function fetchRemoteOk() {
-  const data = await fetchJson("https://remoteok.com/api");
-  return (Array.isArray(data) ? data : [])
-    .filter((j) => j && j.id && j.position)
-    .map((j) => makeJob({
-      source: "remoteok",
-      sourceId: j.id,
-      title: j.position,
-      company: j.company,
-      location: j.location || "Remote",
-      remote: true,
-      salaryMin: j.salary_min,
-      salaryMax: j.salary_max,
-      salaryCurrency: j.salary_min || j.salary_max ? "USD" : null,
-      description: htmlToText(j.description),
-      url: j.url,
-      applyUrl: j.url, // send applicants through Remote OK, per its terms
-      postedAt: j.epoch ?? j.date,
-      tags: j.tags,
-      attribution: "Remote OK",
-    }));
 }
 
 /**
@@ -160,45 +112,6 @@ export async function fetchAdzuna({
       }
       if (rows.length < resultsPerPage) break;
     }
-  }
-  return jobs;
-}
-
-/**
- * Himalayas: remote jobs. No key. OFF by default: its terms ask that jobs not
- * be passed to third-party job sites. Enable only if Himalayas confirms your
- * use is allowed, and always link to the Himalayas URL with credit.
- */
-export async function fetchHimalayas({ q, maxPages = 3 } = {}) {
-  const jobs = [];
-  for (let page = 1; page <= maxPages; page++) {
-    const u = new URL("https://himalayas.app/jobs/api/search");
-    if (q) u.searchParams.set("q", q);
-    u.searchParams.set("sort", "recent");
-    u.searchParams.set("page", String(page));
-    const data = await fetchJson(u);
-    const rows = data.jobs ?? [];
-    for (const j of rows) {
-      const restrictions = (j.locationRestrictions ?? []).map((x) => (typeof x === "string" ? x : x?.name)).filter(Boolean);
-      jobs.push(makeJob({
-        source: "himalayas",
-        sourceId: j.guid || j.applicationLink,
-        title: j.title,
-        company: j.companyName,
-        location: restrictions.length ? restrictions.join(", ") : "Worldwide",
-        remote: true,
-        employmentType: j.employmentType,
-        salaryMin: j.minSalary,
-        salaryMax: j.maxSalary,
-        salaryCurrency: j.currency,
-        description: htmlToText(j.description || j.excerpt),
-        url: j.applicationLink,
-        postedAt: j.pubDate,
-        tags: [...(j.categories ?? []), ...[].concat(j.seniority ?? [])],
-        attribution: "Himalayas",
-      }));
-    }
-    if (!rows.length) break;
   }
   return jobs;
 }

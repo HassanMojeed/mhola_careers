@@ -4,27 +4,22 @@ import { fetchCompanies } from "./ats.mjs";
 import {
   fetchAdzuna,
   fetchArbeitnow,
-  fetchHimalayas,
-  fetchJobicy,
-  fetchRemoteOk,
   fetchRemotive,
 } from "./feeds.mjs";
 import { dedupe, filterJobs } from "./normalize.mjs";
 
+// Jobicy, Remote OK and Himalayas are fetched by runtime.js, not from here.
 const FEEDS = {
   arbeitnow: { fn: fetchArbeitnow, on: true },
-  jobicy: { fn: fetchJobicy, on: true },
   remotive: { fn: fetchRemotive, on: true },
-  remoteok: { fn: fetchRemoteOk, on: true },
   adzuna: { fn: fetchAdzuna, on: () => !!globalThis.Deno?.env.get("ADZUNA_APP_ID") },
-  himalayas: { fn: fetchHimalayas, on: false }, // see the note in feeds.mjs
 };
 
 /**
  * @param {object} opts
  * @param {Array}  opts.companies   ATS boards to fetch (see companies.mjs)
  * @param {object} opts.feeds       per-feed options, or false to turn one off,
- *                                  e.g. { jobicy: { geo: "emea" }, remoteok: false, himalayas: {} }
+ *                                  e.g. { remotive: { category: "data" }, adzuna: false }
  * @param {string[]} opts.keywords  keep jobs whose title/tags contain any of these ([] = keep all)
  * @param {number} opts.maxAgeDays  drop older postings (undated ones are kept)
  * @param {boolean} opts.remoteOnly drop jobs known to be onsite/hybrid
