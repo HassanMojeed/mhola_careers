@@ -16,14 +16,18 @@ const SOURCE_PRIORITY = {greenhouse:1,lever:1,ashby:1,arbeitnow:2,himalayas:3,jo
 const HIMALAYAS_REFRESH_MS = 24 * 60 * 60 * 1000;
 const HIMALAYAS_MAX_PAGES_PER_QUERY = 2;
 const HIMALAYAS_MAX_AVAILABILITY_CHECKS = 30;
+const JOBICY_STATUS_BATCH = 100;
 const nowISO = () => new Date().toISOString();
+const chunk = (items,size) => { const out=[]; for(let i=0;i<items.length;i+=size) out.push(items.slice(i,i+size)); return out; };
+// Retry-After is either a number of seconds or an HTTP date; return the resulting time as ISO, or null.
+const retryAfterUntil = (value,from) => { if(!value) return null; const s=String(value).trim(),d=/^\d+$/.test(s)?new Date(from.getTime()+Number(s)*1000):new Date(s); return Number.isNaN(d.getTime())?null:d.toISOString(); };
 const reply = (body, status=200) => new Response(JSON.stringify(body), {status, headers:{'content-type':'application/json','cache-control':'no-store'}});
 const text = x => String(x||'').replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,' ').replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi,' ').replace(/<[^>]*>/g,' ').replace(/&nbsp;|&#160;/gi,' ').replace(/&amp;/gi,'&').replace(/\s+/g,' ').trim().slice(0,30000);
 const date = x => { if(!x) return null; const d=new Date(/^\d{9,13}$/.test(String(x))?(Number(x)<1e11?Number(x)*1000:Number(x)):x); return Number.isNaN(+d)?null:d; };
 const https = x => { try { const u=new URL(String(x||'')); return u.protocol==='https:'&&!u.username&&!u.password?u.toString():null; } catch { return null; } };
 async function get(url, init={}) {
   const r=await fetch(url,{...init,headers:{'user-agent':'mhola_careers/1.0','accept':'application/json',...(init.headers||{})},signal:AbortSignal.timeout(25000)});
-  if(!r.ok) throw Error(`HTTP ${r.status}`);
+  if(!r.ok) { const e=Error(`HTTP ${r.status}`); e.status=r.status; e.retryAfter=r.headers.get('retry-after'); throw e; }
   return r.json();
 }
 async function db(path,init={}) {
@@ -196,9 +200,14 @@ Deno.serve(async req=>{
         const active=rows.filter(x=>x.is_active),ids=active.map(x=>x.source_id).filter(x=>/^\d+$/.test(x));
         if(ids.length) {
           try {
-            const check=await get(`https://jobicy.com/api/jobs/status?ids=${ids.join(',')}`),map=new Map((check.jobs||[]).map(x=>[String(x.id),x.status]));
+            // Jobicy accepts at most 100 ids per status request; batch them and merge the results.
+            const map=new Map();
+            for(const batch of chunk(ids,JOBICY_STATUS_BATCH)) {
+              const check=await get(`https://jobicy.com/api/jobs/status?ids=${batch.join(',')}`);
+              for(const x of check.jobs||[]) map.set(String(x.id),x.status);
+            }
             for(const row of active) { if(map.get(row.source_id)==='active') feed.push(row); else {row.is_active=false;row.feed_status='inactive';row.verification_status=map.get(row.source_id)==='closed'?'closed':'failed_verification';} }
-          } catch(e) { provider.jobicy.availability_check='temporarily_unavailable';failures.jobicy_status=String(e.message||e).slice(0,200); }
+          } catch(e) { provider.jobicy.availability_check='temporarily_unavailable';const until=retryAfterUntil(e.retryAfter,now);if(until)provider.jobicy.retry_after_until=until;failures.jobicy_status=String(e.message||e).slice(0,200); }
         }
       } else feed.push(...rows.filter(x=>x.is_active));
       stats[source]={fetched:raw.length,matched:rows.filter(x=>x.role_category!=='unclassified').length,placed_main:rows.filter(x=>x.feed_status==='main').length,needs_verification:rows.filter(x=>x.feed_status==='needs_verification').length,rejected:rows.filter(x=>x.feed_status==='rejected').length};

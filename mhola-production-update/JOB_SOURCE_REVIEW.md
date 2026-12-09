@@ -67,11 +67,11 @@ Migration `20261209202557 expand_job_feed_sources` is already applied to project
 ## Verification performed
 
 - `node --check` passes for every `.mjs` and for `runtime.js` and `app-script.js`.
-- A mocked integration run (stubbed `Deno`, `fetch` and Supabase REST; no network) passed 20 of 20 checks: all nine sources reported; bundle duplicates confirmed off; five boards requested; Adzuna skipped without secrets and called with them; nine active rows with the expected sources; ATS posting preferred over aggregator copies; rows within the live constraint value sets; board 404 and feed 500 handled as partial; existing Himalayas cadence and the 401/405 guards unchanged.
+- A mocked integration run (stubbed `Deno`, `fetch` and Supabase REST; no network) passed 22 of 22 checks: all nine sources reported; bundle duplicates confirmed off; five boards requested; Adzuna skipped without secrets and called with them; nine active rows with the expected sources; ATS posting preferred over aggregator copies; rows within the live constraint value sets; board 404 and feed 500 handled as partial; existing Himalayas cadence and the 401/405 guards unchanged; Jobicy status check batched at 100 ids; retry-after window recorded on a rate-limited status check.
 
 ## Open items before deploying the Edge Function
 
-1. **Production drift.** Deployed version 13 batches the Jobicy status check (100 ids per request) and records a retry-after window when it fails. The `runtime.js` on this branch does neither, so deploying it as-is would drop both. Port them first or accept the regression.
+1. **Version-13 Jobicy behaviour — restored.** Deployed version 13 batches the Jobicy status check (100 ids per request) and records a retry-after window when it fails. The `runtime.js` on this branch now does both, so the deploy does not lose them. The code was rebuilt from the deployed bundle's observable behaviour, not copied from its source.
 2. **No live provider call has been made.** The five board slugs, the Remotive payload size and the Arbeitnow pagination have not been checked against the real APIs.
 3. **User-Agent placeholder.** `http.mjs` sends `JobFeedCrawler/1.0 (+https://your-site.example/about)` to every new provider. Replace it with the real site URL before going live.
 4. **Timeouts.** `http.mjs` allows 15 s per request with two retries. Large boards (Stripe in particular) may need more.
